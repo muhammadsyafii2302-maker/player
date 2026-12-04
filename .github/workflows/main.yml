@@ -1,0 +1,97 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Tiap Senin 03:00 UTC: tarik NewPipeExtractor terbaru, build ulang, terbitkan rilis baru
+    - cron: '0 3 * * 1'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      PINNED_NEWPIPE: v0.26.5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Gradle 8.7
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+
+      - name: Generate Gradle wrapper
+        run: gradle wrapper --gradle-version 8.7
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      - name: Cari versi NewPipeExtractor terbaru
+        id: np
+        run: |
+          LATEST=$(curl -fsS -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            https://api.github.com/repos/TeamNewPipe/NewPipeExtractor/releases/latest | jq -r '.tag_name' || true)
+          if [ -z "$LATEST" ] || [ "$LATEST" = "null" ]; then LATEST="$PINNED_NEWPIPE"; fi
+          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
+          echo "NewPipeExtractor terbaru: $LATEST"
+
+      - name: Pemanasan JitPack (tag baru perlu dibuild JitPack dulu)
+        if: steps.np.outputs.latest != env.PINNED_NEWPIPE
+        continue-on-error: true
+        run: |
+          V="${{ steps.np.outputs.latest }}"
+          for i in $(seq 1 18); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "https://jitpack.io/com/github/TeamNewPipe/NewPipeExtractor/$V/NewPipeExtractor-$V.pom" || echo 000)
+            echo "percobaan $i: HTTP $code"
+            [ "$code" = "200" ] && break
+            sleep 10
+          done
+
+      - name: Build APK (ekstraktor terbaru)
+        id: build_latest
+        continue-on-error: true
+        run: |
+          ./gradlew assembleDebug --stacktrace \
+            -PnewpipeVersion=${{ steps.np.outputs.latest }} \
+            -PbuildNumber=${{ github.run_number }} \
+            -PgithubRepo=${{ github.repository }}
+
+      - name: Build ulang dengan versi ekstraktor yang disematkan (cadangan)
+        if: steps.build_latest.outcome == 'failure'
+        run: |
+          ./gradlew assembleDebug --stacktrace \
+            -PnewpipeVersion=${{ env.PINNED_NEWPIPE }} \
+            -PbuildNumber=${{ github.run_number }} \
+            -PgithubRepo=${{ github.repository }}
+
+      - name: Siapkan APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk SoundHoregPlayer.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: SoundHoreg-Player-universal-apk
+          path: SoundHoregPlayer.apk
+          if-no-files-found: error
+
+      - name: Terbitkan rilis (untuk fitur Cek Pembaruan di aplikasi)
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "build-${{ github.run_number }}" SoundHoregPlayer.apk \
+            --title "Build ${{ github.run_number }}" \
+            --notes "NewPipeExtractor: ${{ steps.build_latest.outcome == 'success' && steps.np.outputs.latest || env.PINNED_NEWPIPE }}" \
+            --latest
